@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""
+getYTscripts — Fetch YouTube video transcripts and output a single markdown document.
+
+Usage:
+    getYTscripts URL1,URL2,URL3                    # print markdown to stdout
+    getYTscripts URL1,URL2 -o transcripts.md       # write to file
+    getYTscripts URL1 --lang en,es                 # language preference chain
+    getYTscripts URL1 --timestamps                 # include timestamps
+
+Install dependencies:
+    pip install youtube-transcript-api yt-dlp
+
+If youtube-transcript-api is blocked (cloud IPs), falls back to yt-dlp.
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional
+
+
+# ── URL parsing ──────────────────────────────────────────────────────────────
+
+def extract_video_id(url_or_id: str) -> str:
+    """Extract 11-char video ID from any YouTube URL format or raw ID."""
+    url_or_id = url_or_id.strip()
+    patterns = [
+        r'(?:v=|youtu\.be/|shorts/|embed/|live/)([a-zA-Z0-9_-]{11})',
+        r'^([a-zA-Z0-9_-]{11})$',
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, url_or_id)
+        if m:
+            return m.group(1)
+    raise ValueError(f"Could not extract video ID from: {url_or_id}")
+
+
+# ── Transcript fetching ─────────────────────────────────────────────────────
+
+def fetch_with_transcript_api(video_id: str, languages: Optional[list[str]] = None) -> str:
+    """Fetch transcript using youtube-transcript-api. Returns plain text."""
+    from youtube_transcript_api import YouTubeTranscriptApi
+    api = YouTubeTranscriptApi()
+    if languages:
+        segments = api.fetch(video_id, languages=languages)
+    else:
+        segments = api.fetch(video_id)
+    return " ".join(seg.text for seg in segments)
+
+
+def fetch_with_ytdlp(video_id: str, languages: Optional[list[str]] = None) -> tuple[str, str]:
+    """
+    Fetch transcript using yt-dlp. Returns (title, transcript_text).
+    yt-dlp writes subs to a file; we read it back.
+    """
+    lang = (languages or ["en"])[0]
+    out_template = f"/tmp/yt_transcript_{video_id}"
+
+    # Check if yt-dlp is installed
+    try:
+        subprocess.run(["yt-dlp", "--version"], capture_output=True, check=True)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        raise RuntimeError("yt-dlp not installed. Run: pip install yt-dlp")
+
+    # Download subs only
+    result = subprocess.run(
+        [
+            "yt-dlp",
+            "--skip-download",
+            "--write-auto-subs",
+            "--sub-lang", lang,
+            "--convert-subs", "vtt",
+            "--output", out_template,
+            "--no-warnings",
+            f"https://www.youtube.com/watch?v={video_id}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    # Find the VTT file
+    vtt_files = list(Path("/tmp").glob(f"yt_transcript_{video_id}*.vtt"))
+    if not vtt_files:
+        # Try SRT
+        srt_files = list(Path("/tmp").glob(f"yt_transcript_{video_id}*.srt"))
+        if srt_files:
+            return _parse_srt(srt_files[0])
+        raise RuntimeError(
+            f"yt-dlp did not produce a subtitle file.\n"
+            f"stderr: {result.stderr[:500]}"
+        )
+
+    title, transcript = _parse_vtt(vtt_files[0])
+    # Cleanup temp files
+    for f in Path("/tmp").glob(f"yt_transcript_{video_id}*"):
+        f.unlink(missing_ok=True)
+    return title, transcript
+
+
+def _get_title_with_ytdlp(video_id: str) -> str:
+    """Get just the video title via yt-dlp."""
+    try:
+        result = subprocess.run(
+            ["yt-dlp", "--get-title", f"https://www.youtube.com/watch?v={video_id}"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+    except Exception:
+        pass
+    return video_id
+
+
+def _parse_vtt(vtt_path: Path) -> tuple[str, str]:
+    """Parse VTT subtitle file into (title, clean_text). Title extracted from NOTE line or filename."""
+    text = vtt_path.read_text(encoding="utf-8")
+    title = ""
+
+    # Try to extract title from VTT NOTE metadata
+    title_match = re.search(r"NOTE\s+title\s*:\s*(.+)", text, re.IGNORECASE)
+    if title_match:
+        title = title_match.group(1).strip()
+
+    # Remove VTT metadata and timestamps, keep only spoken text
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Skip metadata headers
+        if line.startswith(("WEBVTT", "Kind:", "Language:", "NOTE")):
+            if not title and line.startswith("NOTE"):
+                pass  # already handled above
+            continue
+        # Skip timestamp lines
+        if re.match(r"[\d:.]+\s*-->\s*[\d:.]+", line):
+            continue
+        # Skip cue identifiers (just a number on its own line)
+        if re.match(r"^\d+$", line):
+            continue
+        # Skip style/cue tags
+        if line.startswith("<"):
+            continue
+        # Clean HTML-like tags
+        line = re.sub(r"<[^>]+>", "", line)
+        if line:
+            lines.append(line)
+
+    return title, " ".join(lines)
+
+
+def _parse_srt(srt_path: Path) -> tuple[str, str]:
+    """Parse SRT subtitle file into (title, clean_text)."""
+    text = srt_path.read_text(encoding="utf-8")
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if re.match(r"^\d+$", line):
+            continue
+        if re.match(r"[\d:,.]+ --> [\d:,.]+", line):
+            continue
+        line = re.sub(r"<[^>]+>", "", line)
+        if line:
+            lines.append(line)
+    return "", " ".join(lines)
+
+
+# ── Main pipeline ───────────────────────────────────────────────────────────
+
+def process_video(url: str, languages: Optional[list[str]] = None,
+                  include_timestamps: bool = False) -> tuple[str, str]:
+    """
+    Fetch transcript for a single video URL.
+    Returns (title, markdown_section).
+    """
+    video_id = extract_video_id(url)
+
+    err1 = err2 = None
+
+    # Method 1: youtube-transcript-api (fast, clean)
+    try:
+        transcript = fetch_with_transcript_api(video_id, languages)
+        title = _get_title_with_ytdlp(video_id)
+        return title, transcript
+    except Exception as e:
+        err1 = e
+
+    # Method 2: yt-dlp (slower, needs JS runtime, but more resilient)
+    try:
+        title, transcript = fetch_with_ytdlp(video_id, languages)
+        if not title:
+            title = _get_title_with_ytdlp(video_id)
+        return title, transcript
+    except Exception as e:
+        err2 = e
+
+    raise RuntimeError(
+        f"Failed to fetch transcript for {url}\n"
+        f"  youtube-transcript-api: {err1}\n"
+        f"  yt-dlp: {err2}"
+    )
+
+
+def build_markdown(results: list[tuple[str, str]]) -> str:
+    """Build a single markdown document from (title, transcript) pairs."""
+    out = []
+    for i, (title, transcript) in enumerate(results):
+        out.append(f"# {title}\n")
+        out.append(transcript)
+        out.append("")  # blank line between videos
+    return "\n".join(out).strip() + "\n"
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Fetch YouTube transcripts as a single markdown document."
+    )
+    parser.add_argument(
+        "urls",
+        help="YouTube URLs separated by commas (e.g., 'url1,url2,url3')",
+    )
+    parser.add_argument(
+        "-o", "--output",
+        default=None,
+        help="Write output to file instead of stdout",
+    )
+    parser.add_argument(
+        "-l", "--lang",
+        default="en",
+        help="Comma-separated language preference chain (default: en)",
+    )
+    parser.add_argument(
+        "--timestamps",
+        action="store_true",
+        help="Include timestamps (yt-dlp fallback only; not currently implemented)",
+    )
+    args = parser.parse_args()
+
+    # Parse URLs
+    urls = [u.strip() for u in re.split(r"[,;\n]+", args.urls) if u.strip()]
+    if not urls:
+        print("Error: No URLs provided.", file=sys.stderr)
+        sys.exit(1)
+
+    languages = [l.strip() for l in args.lang.split(",") if l.strip()]
+
+    # Process each video
+    results = []
+    errors = []
+    for url in urls:
+        try:
+            title, transcript = process_video(url, languages)
+            results.append((title, transcript))
+        except Exception as e:
+            errors.append((url, str(e)))
+            # Add error as a section so the document is still produced
+            vid_id = extract_video_id(url) if "Could not extract" not in str(e) else url
+            results.append((f"ERROR: {vid_id}", f"_Failed to fetch transcript._\n\n```\n{e}\n```"))
+
+    # Build markdown
+    markdown = build_markdown(results)
+
+    # Output
+    if args.output:
+        Path(args.output).write_text(markdown, encoding="utf-8")
+        print(f"Written to {args.output} ({len(results)} video{'s' if len(results) != 1 else ''})")
+    else:
+        print(markdown)
+
+    # Report errors
+    if errors:
+        print(f"\n⚠ {len(errors)} video(s) failed:", file=sys.stderr)
+        for url, err in errors:
+            print(f"  - {url}: {err.split(chr(10))[0]}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
