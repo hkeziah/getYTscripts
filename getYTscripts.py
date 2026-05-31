@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 getYTscripts — Fetch YouTube video transcripts and output a single markdown document.
 

@@ -7,25 +7,24 @@ Fetch YouTube video transcripts and output them as a single markdown document.
 ```bash
 pip install youtube-transcript-api yt-dlp spacy
 python -m spacy download en_core_web_sm
-chmod +x getYTscripts
 ```
 
 ## Usage
 
 ```bash
 # Print formatted markdown to stdout (spaCy mode by default)
-./getYTscripts "https://youtu.be/abc123,https://youtube.com/watch?v=xyz789"
+python3 getYTscripts.py "https://youtu.be/abc123,https://youtube.com/watch?v=xyz789"
 
 # Write to file
-./getYTscripts "url1,url2,url3" -o transcripts.md
+python3 getYTscripts.py "url1,url2,url3" -o transcripts.md
 
 # Choose format
-./getYTscripts "url1" --format spacy   # sentences + paragraphs (default)
-./getYTscripts "url1" --format basic   # paragraphs only (no NLP)
-./getYTscripts "url1" --format raw     # no formatting
+python3 getYTscripts.py "url1" --format spacy   # sentences + paragraphs (default)
+python3 getYTscripts.py "url1" --format basic   # paragraphs only (no NLP)
+python3 getYTscripts.py "url1" --format raw     # no formatting
 
 # Specify language preference
-./getYTscripts "url1" -l en,es
+python3 getYTscripts.py "url1" -l en,es
 ```
 
 Output format — each video gets a `# Title` heading with the transcript below:
